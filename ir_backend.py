@@ -7,6 +7,7 @@ and Boolean Retrieval.  Imported by app.py (Streamlit GUI) and usable on its own
 Libraries: nltk, pypdf, python-docx, numpy, re, io, string, collections
 """
 
+import bisect
 import contextlib
 import io
 import re
@@ -254,6 +255,113 @@ class InvertedIndex:
 
     def query(self, q):
         return evaluate(q, self.get, self.intersect, self.union, self.complement)
+
+
+# ------------------------------------------------------------ Permuterm index
+def permuterm_rotations(word):
+    """All rotations of word + '$'.   hello -> hello$, ello$h, llo$he, lo$hel, o$hell, $hello"""
+    w = word.lower() + "$"
+    return [w[i:] + w[:i] for i in range(len(w))]
+
+
+class PermutermIndex:
+    """Maps every rotation of every vocabulary term back to that term.
+    Rotations are kept sorted so a wildcard becomes a prefix search (bisect)."""
+
+    def __init__(self, vocabulary):
+        self.vocab = sorted(set(vocabulary))
+        self._vocab_set = set(self.vocab)
+        pairs = sorted((rot, t) for t in self.vocab for rot in permuterm_rotations(t))
+        self.keys = [p[0] for p in pairs]          # sorted rotations
+        self.terms = [p[1] for p in pairs]         # term each rotation came from
+
+    def __len__(self):
+        return len(self.keys)
+
+    def _prefix_search(self, prefix):
+        lo = bisect.bisect_left(self.keys, prefix)
+        hi = bisect.bisect_left(self.keys, prefix + "\uffff")
+        return sorted({self.terms[i] for i in range(lo, hi)})
+
+    def lookup_key(self, pattern):
+        """Rotate the query so the wildcard is at the end:  X*Y -> Y$X"""
+        parts = pattern.lower().strip().split("*")
+        if len(parts) == 1:
+            return parts[0] + "$"                  # no wildcard: exact term
+        return parts[-1] + "$" + parts[0]
+
+    def wildcard(self, pattern):
+        """Terms matching a pattern with one or more '*'  (e.g. lear*, *ing, l*n, m*e*n)."""
+        pattern = pattern.lower().strip()
+        if not pattern:
+            raise QueryError("Pattern is empty.")
+        parts = pattern.split("*")
+        if len(parts) == 1:                        # no wildcard: exact term lookup
+            return [pattern] if pattern in self._vocab_set else []
+        candidates = self._prefix_search(self.lookup_key(pattern))
+        if len(parts) > 2:                         # X*Y*Z: permuterm gives X..Z, filter the middle
+            rx = re.compile("^" + ".*".join(re.escape(p) for p in parts) + "$")
+            candidates = [t for t in candidates if rx.match(t)]
+        return candidates
+
+
+# ------------------------------------------------------------- Edit distance
+def edit_distance_table(a, b, sub_cost=1):
+    """Dynamic-programming matrix.  insert = delete = 1, substitute = sub_cost (1 or 2)."""
+    a, b = a.lower(), b.lower()
+    D = np.zeros((len(a) + 1, len(b) + 1), dtype=int)
+    D[:, 0] = np.arange(len(a) + 1)
+    D[0, :] = np.arange(len(b) + 1)
+    for i in range(1, len(a) + 1):
+        for j in range(1, len(b) + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else sub_cost
+            D[i, j] = min(D[i - 1, j] + 1, D[i, j - 1] + 1, D[i - 1, j - 1] + cost)
+    return D
+
+
+def edit_distance(a, b, sub_cost=1):
+    return int(edit_distance_table(a, b, sub_cost)[-1, -1])
+
+
+def edit_operations(a, b, sub_cost=1):
+    """Backtrace the DP matrix.
+    Returns (steps, path): steps = [{'operation', 'word'}] turning a into b one edit at a time,
+    path = [(i, j)] cells of the optimal alignment (for highlighting)."""
+    a, b = a.lower(), b.lower()
+    D = edit_distance_table(a, b, sub_cost)
+    i, j = len(a), len(b)
+    path, ops = [(i, j)], []
+    while i > 0 or j > 0:
+        if i > 0 and j > 0 and a[i - 1] == b[j - 1] and D[i, j] == D[i - 1, j - 1]:
+            ops.append(("match", a[i - 1], b[j - 1])); i -= 1; j -= 1
+        elif i > 0 and j > 0 and D[i, j] == D[i - 1, j - 1] + sub_cost:
+            ops.append(("substitute", a[i - 1], b[j - 1])); i -= 1; j -= 1
+        elif i > 0 and D[i, j] == D[i - 1, j] + 1:
+            ops.append(("delete", a[i - 1], "")); i -= 1
+        else:
+            ops.append(("insert", "", b[j - 1])); j -= 1
+        path.append((i, j))
+    ops.reverse()
+
+    steps, done, rest = [], "", a                   # apply the edits left to right
+    for kind, ca, cb in ops:
+        if kind == "match":
+            done += rest[0]; rest = rest[1:]
+            continue
+        if kind == "substitute":
+            done += cb; rest = rest[1:]; text = f"substitute '{ca}' -> '{cb}'"
+        elif kind == "delete":
+            rest = rest[1:]; text = f"delete '{ca}'"
+        else:
+            done += cb; text = f"insert '{cb}'"
+        steps.append({"operation": text, "word": done + rest})
+    return steps, path[::-1]
+
+
+def nearest_terms(word, vocabulary, k=5, sub_cost=1):
+    """The k vocabulary terms closest to `word` (spelling-correction suggestions)."""
+    scored = sorted((edit_distance(word, t, sub_cost), t) for t in set(vocabulary))
+    return scored[:k]
 
 
 # ---------------------------------------------------------------- sample data

@@ -3,9 +3,11 @@ app.py  -  GUI (Streamlit).  All IR logic lives in ir_backend.py.
 Run locally:  streamlit run app.py
 """
 
+import nltk
 import pandas as pd
 import streamlit as st
 
+import function_table
 import ir_backend as ir
 
 st.set_page_config(page_title="Boolean Retrieval Lab", page_icon="🔎", layout="wide")
@@ -65,9 +67,12 @@ st.sidebar.success(f"{len(tokens)} documents · {len(matrix.terms)} unique terms
 
 # ---------------------------------------------------------------- tabs
 st.title("Boolean Retrieval Lab")
-t_pre, t_mat, t_inv, t_query = st.tabs(
-    ["1 · Pre-processing", "2 · Incidence matrix", "3 · Inverted index", "4 · Query"]
+t_pre, t_mat, t_inv, t_query, t_perm, t_edit, t_ref = st.tabs(
+    ["1 · Pre-processing", "2 · Incidence matrix", "3 · Inverted index", "4 · Query",
+     "5 · Permuterm index", "6 · Edit distance", "7 · Functions & libraries"]
 )
+
+vocab = matrix.terms                       # final pre-processed terms shared by every tab
 
 # ---- Q1: pre-processing
 with t_pre:
@@ -146,3 +151,69 @@ with t_query:
                 with st.container(border=True):
                     st.markdown(f"**{d}**")
                     st.caption(snippet(raw[d]))
+
+
+# ---- Permuterm index
+with t_perm:
+    st.subheader("Permuterm index")
+    st.caption(f"Built over the corpus vocabulary: {len(vocab)} terms → "
+               f"{sum(len(t) + 1 for t in vocab)} rotations.")
+
+    st.markdown("##### Permuterm rotations for a given word")
+    word = st.text_input("Word", value="hello", key="perm_word").strip().lower()
+    if word:
+        rots = ir.permuterm_rotations(word)
+        st.dataframe(pd.DataFrame({"rotation": rots, "left-rotated by": range(len(rots))}),
+                     hide_index=True, width="stretch")
+
+    st.markdown("##### Wildcard search on the corpus")
+    st.caption("Use `*` for any characters, e.g. `lear*`, `*ing`, `l*n`, `m*e*n`. "
+               "The query is rotated so `*` is at the end (X*Y → Y$X) and looked up as a prefix.")
+    pattern = st.text_input("Wildcard pattern", placeholder="e.g.  neur*", key="perm_pattern")
+    perm = ir.PermutermIndex(vocab)
+    if pattern.strip():
+        try:
+            matched = perm.wildcard(pattern)
+        except ir.QueryError as e:
+            st.error(str(e))
+        else:
+            st.write(f"Rotated lookup key: `{perm.lookup_key(pattern)}*`")
+            if not matched:
+                st.info("No term in the corpus matches this pattern.")
+            else:
+                st.dataframe(pd.DataFrame(
+                    [(t, len(index.postings[t]), ", ".join(index.postings[t])) for t in matched],
+                    columns=["matching term", "doc freq", "documents"]),
+                    hide_index=True, width="stretch")
+    with st.expander("View the full permuterm index (rotation → term)"):
+        st.dataframe(pd.DataFrame({"rotation": perm.keys, "term": perm.terms}),
+                     hide_index=True, height=300, width="stretch")
+
+# ---- Edit distance
+with t_edit:
+    st.subheader("Edit distance (Levenshtein)")
+    c1, c2, c3 = st.columns([2, 2, 1])
+    w1 = c1.text_input("From word", value="kitten", key="ed_w1").strip().lower()
+    w2 = c2.text_input("To word", value="sitting", key="ed_w2").strip().lower()
+    sub = c3.radio("Substitute cost", [1, 2], horizontal=True,
+                   help="Insert and delete always cost 1. Some textbooks use 2 for substitution.")
+
+    if w1 or w2:
+        D = ir.edit_distance_table(w1, w2, sub)
+        dist = int(D[-1, -1])
+
+        m1, m2 = st.columns(2)
+        m1.metric("Edit distance", dist)
+        m2.metric("NLTK check", "agrees ✔" if dist == nltk.edit_distance(
+            w1, w2, substitution_cost=sub, transpositions=False) else "DIFFERS ✖")
+
+# ---- Functions & libraries
+with t_ref:
+    st.subheader("Functions and libraries used")
+    task = st.multiselect("Filter by task", sorted({r[0] for r in function_table.ROWS}))
+    rows = [r for r in function_table.ROWS if not task or r[0] in task]
+    st.dataframe(pd.DataFrame(rows, columns=function_table.HEADERS), hide_index=True,
+                 height=520, width="stretch")
+    st.download_button("Download table (CSV)",
+                       pd.DataFrame(function_table.ROWS, columns=function_table.HEADERS).to_csv(index=False).encode(),
+                       "functions_and_libraries.csv")
