@@ -29,5 +29,5 @@ jobs:
 
       - name: Wake or Ping Streamlit App
         env:
-          STREAMLIT_APP_URL: ${{ secrets.STREAMLIT_APP_URL }}
+          BOOLEAN_RETRIEVAL_URL: ${{ secrets.STREAMLIT_APP_URL }}
         run: python wake_app.py
